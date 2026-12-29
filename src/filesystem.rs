@@ -1,15 +1,15 @@
 use aes::Aes128;
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    vec,
+    vec, vec::Vec,
 };
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
 #[cfg(feature = "std")]
-use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+use crate::{AllocEntry, AllocList, BlockLevel, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
 use crate::{
-    Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+    Allocator, BLOCK_SIZE, BlockAddr, BlockMeta, Disk, HEADER_RING, Header,
     RECORD_SIZE, Transaction,
 };
 
