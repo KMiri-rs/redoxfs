@@ -57,12 +57,14 @@ pub trait Disk {
     fn size(&mut self) -> Result<u64>;
 }
 
+#[cfg(feature = "std")]
 pub enum DynDisk {
     DiskFile(self::file::DiskFile),
     #[cfg(target_os = "redox")]
     DiskRing(self::ring::DiskRing),
 }
 
+#[cfg(feature = "std")]
 impl Disk for DynDisk {
     async unsafe fn read_at(&mut self, block: u64, buffer: &mut [u8]) -> Result<usize> {
         match self {

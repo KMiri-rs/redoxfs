@@ -1,0 +1,19 @@
+[package]
+name = "redoxfs-kmiri-service"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+redoxfs = { path = "..", default-features = false, features = ["std"] }
+redox_syscall = "0.9.5"
+redox-scheme = "0.12"
+libredox = "0.1.20"
+redox-path = "0.4.1"
+pollster = "1"
+log = "0.4"
+smallvec = "1"
+range-tree = "0.1.1"

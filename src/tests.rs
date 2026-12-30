@@ -1,37 +1,51 @@
+#[cfg(miri)]
+use crate::DiskMemory as TestDisk;
+#[cfg(not(miri))]
+use crate::DiskSparse as TestDisk;
 use crate::{
-    ALLOC_GC_THRESHOLD, BLOCK_SIZE, BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList,
-    DiskSparse, FileSystem, Node, TreePtr,
-    htree::{HTREE_IDX_ENTRIES, HTreeHash, HTreeNode, HTreePtr},
-    transaction::{FsCtx, level_data, level_data_mut},
+    htree::{HTreeHash, HTreeNode, HTreePtr, HTREE_IDX_ENTRIES},
+    transaction::{level_data, level_data_mut, FsCtx},
+    BlockAddr, BlockData, BlockMeta, BlockPtr, DirEntry, DirList, FileSystem, Node, TreePtr,
+    ALLOC_GC_THRESHOLD, BLOCK_SIZE,
 };
 use core::panic;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::Relaxed;
-use std::{fs, time};
-
-static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 async fn with_redoxfs<T, F>(callback: F) -> T
 where
     T: Send + Sync + 'static,
-    F: AsyncFnOnce(FileSystem<DiskSparse>) -> T + Send + Sync + 'static,
+    F: AsyncFnOnce(FileSystem<TestDisk>) -> T + Send + Sync + 'static,
 {
-    let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
-
-    let res = {
-        let disk = DiskSparse::create(dbg!(&disk_path), 1024 * 1024 * 1024).unwrap();
-
-        let ctime = dbg!(time::SystemTime::now().duration_since(time::UNIX_EPOCH)).unwrap();
-        let fs = FileSystem::create(disk, None, ctime.as_secs(), ctime.subsec_nanos())
-            .await
-            .unwrap();
-
+    #[cfg(miri)]
+    {
+        let disk = TestDisk::new(8 << 20);
+        let fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
         callback(fs).await
-    };
+    }
+    #[cfg(not(miri))]
+    {
+        use std::{
+            fs,
+            sync::atomic::{AtomicUsize, Ordering::Relaxed},
+            time,
+        };
+        static IMAGE_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let disk_path = format!("image{}.bin", IMAGE_SEQ.fetch_add(1, Relaxed));
 
-    dbg!(fs::remove_file(dbg!(disk_path))).unwrap();
+        let res = {
+            let disk = TestDisk::create(dbg!(&disk_path), 1024 * 1024 * 1024).unwrap();
 
-    res
+            let ctime = dbg!(time::SystemTime::now().duration_since(time::UNIX_EPOCH)).unwrap();
+            let fs = FileSystem::create(disk, None, ctime.as_secs(), ctime.subsec_nanos())
+                .await
+                .unwrap();
+
+            callback(fs).await
+        };
+
+        dbg!(fs::remove_file(dbg!(disk_path))).unwrap();
+
+        res
+    }
 }
 
 #[pollster::test]
@@ -180,8 +194,8 @@ async fn empty_dir() {
 /// algorithms used to change the H-tree state.
 async fn create_minimal_l2_htree(
     child1_name: &str,
-    mut fs: FileSystem<DiskSparse>,
-) -> (FileSystem<DiskSparse>, TreePtr<Node>) {
+    mut fs: FileSystem<TestDisk>,
+) -> (FileSystem<TestDisk>, TreePtr<Node>) {
     let parent_ptr = TreePtr::<Node>::root();
     let child_ptr = fs
         .tx(async |tx| {
@@ -1120,4 +1134,39 @@ async fn split_htree_with_multiple_levels_using_duplicates() {
         .unwrap();
     })
     .await;
+}
+
+#[pollster::test]
+async fn rollback_on_no_space() {
+    use crate::{DiskMemory, HEADER_RING};
+    use syscall::error::{ENOENT, ENOSPC};
+
+    let disk = DiskMemory::new((HEADER_RING + 64) * BLOCK_SIZE);
+    let mut fs = FileSystem::create(disk, None, 1, 0).await.unwrap();
+    let free = fs.allocator().free();
+    let root = TreePtr::root();
+    let failed: syscall::error::Result<()> = fs
+        .tx(async |tx| {
+            tx.create_node(root, "pending", Node::MODE_FILE, 1, 0)
+                .await?;
+            // The transaction always aborts. Never commit these temporary reservations.
+            for _ in 0..=free {
+                unsafe { tx.allocate(&mut FsCtx, BlockMeta::default())? };
+            }
+            panic!("allocated more blocks than the disk contains");
+        })
+        .await;
+    assert_eq!(failed.unwrap_err().errno, ENOSPC);
+    assert_eq!(fs.allocator().free(), free);
+    let mut fs = FileSystem::open(fs.disk, None, Some(0), false)
+        .await
+        .unwrap();
+    assert_eq!(fs.allocator().free(), free);
+    assert_eq!(
+        fs.tx(async |tx| tx.find_node(root, "pending").await)
+            .await
+            .unwrap_err()
+            .errno,
+        ENOENT
+    );
 }

@@ -1,15 +1,15 @@
 use aes::Aes128;
 use alloc::{
     collections::{BTreeMap, VecDeque},
-    vec,
+    vec, vec::Vec,
 };
 use syscall::error::{EKEYREJECTED, ENOENT, ENOKEY, Error, Result};
 use xts_mode::{Xts128, get_tweak_default};
 
 #[cfg(feature = "std")]
-use crate::{AllocEntry, AllocList, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
+use crate::{AllocEntry, AllocList, BlockLevel, BlockData, BlockTrait, Key, KeySlot, Node, Salt, TreeList};
 use crate::{
-    Allocator, BLOCK_SIZE, BlockAddr, BlockLevel, BlockMeta, Disk, HEADER_RING, Header,
+    Allocator, BLOCK_SIZE, BlockAddr, BlockMeta, Disk, HEADER_RING, Header,
     RECORD_SIZE, Transaction,
 };
 
@@ -127,11 +127,29 @@ impl<D: Disk> FileSystem<D> {
     /// We need to pass ctime and ctime_nsec in order to initialize the unix timestamps
     #[cfg(feature = "std")]
     pub async fn create_reserved(
+        disk: D,
+        password_opt: Option<&[u8]>,
+        reserved: &[u8],
+        ctime: u64,
+        ctime_nsec: u32,
+    ) -> Result<Self> {
+        Self::format(disk, password_opt, reserved, ctime, ctime_nsec, None).await
+    }
+
+    /// Format an unencrypted in-memory test volume without consulting host entropy.
+    #[cfg(all(miri, feature = "std"))]
+    pub async fn create_test_volume(disk: D, uuid: [u8; 16]) -> Result<Self> {
+        Self::format(disk, None, &[], 1, 0, Some(uuid)).await
+    }
+
+    #[cfg(feature = "std")]
+    async fn format(
         mut disk: D,
         password_opt: Option<&[u8]>,
         reserved: &[u8],
         ctime: u64,
         ctime_nsec: u32,
+        uuid: Option<[u8; 16]>,
     ) -> Result<Self> {
         let disk_size = disk.size()?;
         let disk_blocks = disk_size / BLOCK_SIZE;
@@ -156,7 +174,10 @@ impl<D: Disk> FileSystem<D> {
             }
         }
 
-        let mut header = Header::new(fs_blocks * BLOCK_SIZE);
+        let mut header = match uuid {
+            Some(id) => Header::with_uuid(fs_blocks * BLOCK_SIZE, id),
+            None => Header::new(fs_blocks * BLOCK_SIZE),
+        };
 
         let cipher_opt = match password_opt {
             Some(password) => {

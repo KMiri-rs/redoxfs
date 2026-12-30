@@ -13,6 +13,27 @@ use self::scheme::FileScheme;
 pub mod resource;
 pub mod scheme;
 
+pub(super) struct Services<'a> {
+    socket: &'a Socket,
+    credentials: libredox::Fd,
+}
+
+impl Services<'_> {
+    fn socket(&self) -> syscall::Result<&Socket> {
+        Ok(self.socket)
+    }
+
+    fn credentials(&self) -> syscall::Result<&libredox::Fd> {
+        Ok(&self.credentials)
+    }
+}
+
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+}
+
 //FIXME: mut callback is not mut
 #[allow(unused_mut)]
 
@@ -29,7 +50,15 @@ where
     let mounted_path = format!("/scheme/{}", mountpoint.display());
 
     let mut state = SchemeState::new();
-    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), filesystem, &socket)?;
+    let services = Services {
+        socket: &socket,
+        credentials: libredox::Fd::open(
+            "/scheme/proc/proc-creds-capability",
+            libredox::flag::O_RDONLY,
+            0,
+        )?,
+    };
+    let mut scheme = FileScheme::new(scheme_name, mounted_path.clone(), filesystem, services)?;
 
     redox_scheme::scheme::register_sync_scheme(
         &socket,

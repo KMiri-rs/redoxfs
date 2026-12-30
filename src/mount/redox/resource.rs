@@ -1,5 +1,4 @@
 use std::slice;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::collections::BTreeMap;
 use libredox::call::MmapArgs;
@@ -369,7 +368,7 @@ impl Fmap {
         //println!("ADDR {:p} {:p}", base, address);
 
         // Read buffer from disk
-        let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let atime = super::now();
 
         let buf = unsafe { slice::from_raw_parts_mut(address, unaligned_size) };
 
@@ -407,7 +406,7 @@ impl Fmap {
         tx: &mut Transaction<D>,
     ) -> Result<()> {
         if self.flags & PROT_WRITE == PROT_WRITE {
-            let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let mtime = super::now();
             block_on(tx.write_node(
                 node_ptr,
                 offset,
@@ -542,7 +541,7 @@ impl<D: Disk> Resource<D> for FileResource {
             }
         }
 
-        let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let atime = super::now();
         block_on(tx.read_node(
             self.node_ptr,
             offset,
@@ -571,7 +570,7 @@ impl<D: Disk> Resource<D> for FileResource {
         if let Some(fmap_info) = fmaps.get_mut(&self.node_ptr.id()) {
             fmap_info.version += 1;
         }
-        let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mtime = super::now();
         block_on(tx.write_node(
             self.node_ptr,
             effective_offset,
@@ -777,7 +776,7 @@ impl<D: Disk> Resource<D> for FileResource {
 
     fn truncate(&mut self, len: u64, tx: &mut Transaction<D>) -> Result<()> {
         if self.flags & O_ACCMODE == O_RDWR || self.flags & O_ACCMODE == O_WRONLY {
-            let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let mtime = super::now();
             block_on(tx.truncate_node(self.node_ptr, len, mtime.as_secs(), mtime.subsec_nanos()))?;
             Ok(())
         } else {

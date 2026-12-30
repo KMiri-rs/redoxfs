@@ -1,0 +1,14 @@
+page_table = true
+total_mem_size = 0x10000000
+stack_mem_size = 0x400000
+
+# Leave space for the in-memory disk, interpreter stacks and transaction buffers.
+[[memory_map]]
+base = 0
+len = 0x8000000
+kind = "usable"
+
+[[memory_map]]
+base = 0x8000000
+len = 0x8000000
+kind = "reserved"
