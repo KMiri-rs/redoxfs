@@ -51,7 +51,7 @@ fn dispatch(
     state: &mut SchemeState,
     mut sqe: Sqe,
     buf: &mut [u8],
-) -> Result<usize> {
+) -> Result<(usize, Option<Cqe>)> {
     let op = Opcode::try_from_raw(sqe.opcode).unwrap();
     assert_eq!(sqe.args[2], buf.len() as u64);
     match op {
@@ -79,11 +79,11 @@ fn dispatch(
             if matches!(op, Opcode::OpenAt) {
                 assert_eq!(cqe.extra_raw[0], NewFdFlags::POSITIONED.bits());
             }
-            Ok(result)
+            Ok((result, Some(cqe)))
         }
         RequestKind::OnClose { id, .. } => {
             server.on_close(id);
-            Ok(0)
+            Ok((0, None))
         }
         _ => panic!("unexpected request kind"),
     }
@@ -111,7 +111,7 @@ fn scheme_roundtrip() {
             ],
             ..Sqe::default()
         };
-        dispatch(&mut server, &mut state, sqe, buf)
+        dispatch(&mut server, &mut state, sqe, buf).map(|(value, _)| value)
     };
     use syscall::{EACCES, EBADF, EEXIST, O_CREAT, O_EXCL, O_RDONLY, O_RDWR};
     let mut name = *b"private";
@@ -157,4 +157,107 @@ fn scheme_roundtrip() {
     );
     send(Opcode::CloseMsg, reader, &mut [], 0, 0).unwrap();
     send(Opcode::CloseMsg, root, &mut [], 0, 0).unwrap();
+}
+
+// Each capture is a complete request stream from one bootstrap session.
+// Never dispatch a pointer supplied by the trace or assume its handles are
+// the ones allocated by this FileScheme.
+#[test]
+#[ignore = "requires a scheme/record log via ./kmiri.sh replay LOG"]
+fn replay_kernel_requests() {
+    use syscall::{O_CREAT, O_EXCL, O_RDWR};
+    use Opcode::{CloseMsg, OpenAt, Read, Write};
+    let trace = option_env!("REDOX_KERNEL_TRACE").expect("run ./kmiri.sh replay LOG");
+    let mut lines = trace.lines();
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let mut server = new_server();
+        let mut state = SchemeState::new();
+        let root = server.scheme_root().unwrap();
+        let mut active = None;
+        let mut creating = true;
+        for (op, number, len) in [
+            (OpenAt, 37, 4),
+            (Write, 41, 5),
+            (CloseMsg, 41, 0),
+            (OpenAt, 37, 4),
+            (Read, 42, 5),
+            (CloseMsg, 42, 0),
+            (CloseMsg, 37, 0),
+        ] {
+            let line = lines.next().unwrap();
+            assert_eq!(line.len(), 138);
+            let mut sqe = Sqe::default();
+            let mut data = [0; 5];
+            assert_eq!(sqe.len(), 64);
+            for (i, out) in sqe.iter_mut().chain(data.iter_mut()).enumerate() {
+                *out = u8::from_str_radix(&line[2 * i..2 * i + 2], 16).unwrap();
+            }
+            assert_eq!(sqe.opcode, op as u8);
+            assert_eq!(sqe._rsvd, 0);
+            assert_eq!(&sqe.args[..3], &[number, 0, len as u64]);
+            sqe.args[0] = if number == 37 { root } else { active.unwrap() } as u64;
+            match op {
+                OpenAt => {
+                    assert_eq!(&data, b"note\0");
+                    assert!(active.is_none());
+                    let flags = sqe.args[3] as usize;
+                    assert_eq!(
+                        flags,
+                        if creating {
+                            O_RDWR | O_CREAT | O_EXCL | 0o600
+                        } else {
+                            O_RDWR
+                        }
+                    );
+                    creating = false;
+                }
+                Write | Read => {
+                    assert_eq!(sqe.args[3], 0);
+                    assert_eq!(
+                        data,
+                        if matches!(op, Write) {
+                            *b"redox"
+                        } else {
+                            [0; 5]
+                        }
+                    );
+                }
+                CloseMsg => assert_eq!(data, [0; 5]),
+                _ => unreachable!(),
+            }
+            let (value, reply) = dispatch(&mut server, &mut state, sqe, &mut data[..len]).unwrap();
+            if let Some(cqe) = reply {
+                // The kernel can consume the original completion bytes in a
+                // separate run. Only Read has output data.
+                let mut frame = [0; 21];
+                frame[..16].copy_from_slice(&cqe);
+                if matches!(op, Read) {
+                    frame[16..].copy_from_slice(&data);
+                }
+                replies.push(frame);
+            }
+            match op {
+                OpenAt => active = Some(value),
+                Read | Write => {
+                    assert_eq!(value, 5);
+                    assert_eq!(&data, b"redox");
+                }
+                CloseMsg => {
+                    assert_eq!(value, 0);
+                    active = None;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    assert!(lines.next().is_none());
+    assert_eq!(replies.len(), 8);
+    assert_eq!(replies[..4], replies[4..]);
+    let mut hex = String::new();
+    for byte in replies[..4].iter().flatten() {
+        use std::fmt::Write;
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    println!("\nREDOXFS_CQES {hex}");
 }
