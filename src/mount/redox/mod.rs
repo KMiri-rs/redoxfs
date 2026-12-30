@@ -13,6 +13,12 @@ use self::scheme::FileScheme;
 pub mod resource;
 pub mod scheme;
 
+fn now() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+}
+
 //FIXME: mut callback is not mut
 #[allow(unused_mut)]
 
