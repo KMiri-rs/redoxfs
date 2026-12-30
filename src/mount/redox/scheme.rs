@@ -4,7 +4,6 @@ use std::marker::PhantomData;
 use std::mem;
 use std::str;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloc::borrow::Cow;
 use libredox::Fd;
@@ -12,7 +11,7 @@ use pollster::block_on;
 use redox_path::RedoxReference;
 use redox_path::RedoxScheme;
 use redox_path::RedoxStr;
-use redox_scheme::{CallerCtx, OpenResult, SendFdRequest, Socket, scheme::SchemeSync};
+use redox_scheme::{CallerCtx, OpenResult, SendFdRequest, scheme::SchemeSync};
 use smallvec::SmallVec;
 use syscall::FobtainFdFlags;
 use syscall::MunmapFlags;
@@ -90,15 +89,13 @@ pub struct FileScheme<'sock, D: Disk> {
     scheme_name: RedoxScheme<'sock>,
     mounted_path: String,
     pub(crate) fs: FileSystem<D>,
-    socket: &'sock Socket,
+    services: super::Services<'sock>,
     next_id: AtomicUsize,
     handles: BTreeMap<usize, Handle<D>>,
     fmap: super::resource::Fmaps,
 
     // Map of file id to other scheme's file descriptor.
     other_scheme_fd_map: BTreeMap<u32, Fd>,
-
-    proc_creds_capability: Fd,
 }
 
 impl<'sock, D: Disk> FileScheme<'sock, D> {
@@ -106,25 +103,18 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         scheme_name: String,
         mounted_path: String,
         fs: FileSystem<D>,
-        socket: &'sock Socket,
+        services: super::Services<'sock>,
     ) -> Result<FileScheme<'sock, D>> {
         Ok(FileScheme {
             scheme_name: RedoxScheme::new(scheme_name)
                 .expect("scheme name for FileScheme is not valid"),
             mounted_path,
             fs,
-            socket,
+            services,
             next_id: AtomicUsize::new(1),
             handles: BTreeMap::new(),
             fmap: BTreeMap::new(),
             other_scheme_fd_map: BTreeMap::new(),
-            proc_creds_capability: {
-                libredox::Fd::open(
-                    "/scheme/proc/proc-creds-capability",
-                    libredox::flag::O_RDONLY,
-                    0,
-                )?
-            },
         })
     }
 
@@ -138,7 +128,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
         node: TreeData<Node>,
         nodes: &mut SmallVec<[(TreeData<Node>, String); 16]>,
     ) -> Result<ResolveResult<'a, RedoxReference<'a>>> {
-        let atime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let atime = super::now();
         // symbolic link is relative to this part of the url
         let mut working_dir = full_path.dirname();
         // node of the link
@@ -350,7 +340,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                             return Err(Error::new(EACCES));
                         }
 
-                        let mtime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                        let mtime = super::now();
                         block_on(self.fs.tx(async |tx| {
                             tx.truncate_node(node_ptr, 0, mtime.as_secs(), mtime.subsec_nanos())
                                 .await
@@ -400,7 +390,7 @@ impl<'sock, D: Disk> FileScheme<'sock, D> {
                 };
 
                 let node_ptr = block_on(self.fs.tx(async |tx| {
-                    let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                    let ctime = super::now();
                     let mut node = tx
                         .create_node(
                             parent.ptr(),
@@ -920,7 +910,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
     }
 
     fn unlinkat(&mut self, dirfd: usize, path: &str, flags: usize, ctx: &CallerCtx) -> Result<()> {
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) = get_uid_gid_from_pid(self.services.credentials()?, ctx.pid)?;
         let path = RedoxReference::new(path).ok_or(Error::new(EINVAL))?;
         let path = match Handle::get_resource_or(self.handles.get(&dirfd))? {
             // If pathname is absolute, then dirfd is ignored.
@@ -1039,7 +1029,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             Some(res) => res.node_ptr(),
             None => TreePtr::root(),
         };
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) = get_uid_gid_from_pid(self.services.credentials()?, ctx.pid)?;
         self.flink_internal(id, dir_ptr, path, flags, uid, gid)
     }
 
@@ -1076,7 +1066,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
             None => TreePtr::root(),
         };
 
-        let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+        let (_pid, uid, gid) = get_uid_gid_from_pid(self.services.credentials()?, ctx.pid)?;
 
         self.frename_internal(
             old_dir_ptr,
@@ -1206,7 +1196,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
 
         let mut other_scheme_fd = usize::MAX;
         if let Err(e) = sendfd_request.obtain_fd(
-            &self.socket,
+            self.services.socket()?,
             FobtainFdFlags::empty(),
             std::slice::from_mut(&mut other_scheme_fd),
         ) {
@@ -1251,7 +1241,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
                     return Err(Error::new(EEXIST));
                 }
 
-                let ctime = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                let ctime = super::now();
                 let mut node = block_on(tx.create_node(
                     parent_resource_ptr,
                     last_part.as_ref(),
@@ -1286,7 +1276,7 @@ impl<'sock, D: Disk> SchemeSync for FileScheme<'sock, D> {
         match kind {
             StdFsCallKind::Fchown => {
                 let (new_uid, new_gid) = (metadata.arg1 as u32, metadata.arg2 >> 32 as u32);
-                let (_pid, uid, gid) = get_uid_gid_from_pid(&self.proc_creds_capability, ctx.pid)?;
+                let (_pid, uid, gid) = get_uid_gid_from_pid(self.services.credentials()?, ctx.pid)?;
                 if uid != 0 && (uid != ctx.uid || gid != ctx.gid) {
                     return Err(Error::new(EPERM));
                 }
