@@ -31,16 +31,67 @@ fn now() -> std::time::Duration {
     std::time::Duration::from_secs(2)
 }
 
-#[test]
-fn scheme_roundtrip() {
+type Server = scheme::FileScheme<'static, DiskMemory>;
+
+fn new_server() -> Server {
     let fs = pollster::block_on(FileSystem::create(DiskMemory::new(8 << 20), None, 1, 0)).unwrap();
-    let mut server = scheme::FileScheme::new(
+    scheme::FileScheme::new(
         "disk".into(),
         "/scheme/disk".into(),
         fs,
         Services(core::marker::PhantomData),
     )
-    .unwrap();
+    .unwrap()
+}
+
+// Only these operations have a single byte buffer (or none). Bind the
+// pointer here, after validating the operation and length, for every caller.
+fn dispatch(
+    server: &mut Server,
+    state: &mut SchemeState,
+    mut sqe: Sqe,
+    buf: &mut [u8],
+) -> Result<usize> {
+    let op = Opcode::try_from_raw(sqe.opcode).unwrap();
+    assert_eq!(sqe.args[2], buf.len() as u64);
+    match op {
+        Opcode::OpenAt | Opcode::UnlinkAt => {
+            core::str::from_utf8(buf).unwrap();
+        }
+        Opcode::CloseMsg => assert!(buf.is_empty()),
+        Opcode::Read | Opcode::Write => (),
+        _ => panic!("unsupported request"),
+    }
+    assert!(sqe.sqe_flags.is_empty());
+    sqe.args[1] = buf.as_mut_ptr() as u64;
+    let tag = sqe.tag;
+    // SAFETY: Request and Response are transparent wrappers in redox-scheme 0.12.
+    // Each packet has a live, exclusive buffer until synchronous
+    // dispatch completes. All OpenAt inputs below are UTF-8.
+    let request = unsafe { core::mem::transmute::<Sqe, Request>(sqe) };
+    match request.kind() {
+        RequestKind::Call(call) => {
+            let response = call.handle_sync(server, state);
+            let cqe = unsafe { core::mem::transmute::<Response, Cqe>(response) };
+            assert_eq!(cqe.tag, tag);
+            assert_eq!(cqe.flags, CqeOpcode::RespondRegular as u8);
+            let result = Error::demux(cqe.result as usize)?;
+            if matches!(op, Opcode::OpenAt) {
+                assert_eq!(cqe.extra_raw[0], NewFdFlags::POSITIONED.bits());
+            }
+            Ok(result)
+        }
+        RequestKind::OnClose { id, .. } => {
+            server.on_close(id);
+            Ok(0)
+        }
+        _ => panic!("unexpected request kind"),
+    }
+}
+
+#[test]
+fn scheme_roundtrip() {
+    let mut server = new_server();
     let root = server.scheme_root().unwrap();
     let mut state = SchemeState::new();
     let mut tag = 0;
@@ -52,7 +103,7 @@ fn scheme_roundtrip() {
             tag,
             args: [
                 fd as u64,
-                buf.as_mut_ptr() as u64,
+                0,
                 buf.len() as u64,
                 arg as u64,
                 0,
@@ -60,28 +111,7 @@ fn scheme_roundtrip() {
             ],
             ..Sqe::default()
         };
-        // SAFETY: Request and Response are transparent wrappers in redox-scheme 0.12.
-        // Each packet has a fresh tag and a live, exclusive buffer until synchronous
-        // dispatch completes. All OpenAt inputs below are UTF-8.
-        let request = unsafe { core::mem::transmute::<Sqe, Request>(sqe) };
-        match request.kind() {
-            RequestKind::Call(call) => {
-                let response = call.handle_sync(&mut server, &mut state);
-                let cqe = unsafe { core::mem::transmute::<Response, Cqe>(response) };
-                assert_eq!(cqe.tag, tag);
-                assert_eq!(cqe.flags, CqeOpcode::RespondRegular as u8);
-                let result = Error::demux(cqe.result as usize)?;
-                if matches!(op, Opcode::OpenAt) {
-                    assert_eq!(cqe.extra_raw[0], NewFdFlags::POSITIONED.bits());
-                }
-                Ok(result)
-            }
-            RequestKind::OnClose { id, .. } => {
-                server.on_close(id);
-                Ok(0)
-            }
-            _ => panic!("unexpected request kind"),
-        }
+        dispatch(&mut server, &mut state, sqe, buf)
     };
     use syscall::{EACCES, EBADF, EEXIST, O_CREAT, O_EXCL, O_RDONLY, O_RDWR};
     let mut name = *b"private";
