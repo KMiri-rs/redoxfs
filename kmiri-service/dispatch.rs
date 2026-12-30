@@ -63,6 +63,11 @@ fn dispatch(
             core::str::from_utf8(buf).unwrap();
         }
         Opcode::CloseMsg => assert!(buf.is_empty()),
+        Opcode::StdFsCall => {
+            use syscall::StdFsCallKind::{Fsync, Ftruncate};
+            assert!(buf.is_empty());
+            assert!(sqe.args[3] == Fsync as u64 || sqe.args[3] == Ftruncate as u64);
+        }
         Opcode::Read | Opcode::Write => (),
         _ => panic!("unsupported request"),
     }
